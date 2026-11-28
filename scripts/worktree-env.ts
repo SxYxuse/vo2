@@ -16,6 +16,13 @@ export function pathHash(worktreePath: string) {
   return createHash("sha256").update(worktreePath).digest("hex").slice(0, HASH_LENGTH);
 }
 
+export function isOwnDatabase(
+  database: string | undefined,
+  worktreePath: string,
+): database is string {
+  return !!database?.startsWith(DATABASE_PREFIX) && database.endsWith(`_${pathHash(worktreePath)}`);
+}
+
 export function worktreeDatabaseName(branch: string, worktreePath: string) {
   const room = MAX_IDENTIFIER - DATABASE_PREFIX.length - 1 - HASH_LENGTH;
   const slug = branch

@@ -6,7 +6,9 @@ import { join } from "node:path";
 import {
   SHARED_DATABASE,
   assertSafeIdentifier,
+  databaseFromUrl,
   databaseUrl,
+  isOwnDatabase,
   migrateLegacyPgPort,
   pgPort,
   pickPort,
@@ -19,6 +21,7 @@ import {
 
 export const CONTAINER = "vo2-postgres";
 const isolate = process.argv.includes("--isolate");
+const reset = process.argv.includes("--reset");
 
 function git(...args: string[]) {
   return execFileSync("git", args, { encoding: "utf8" }).trim();
@@ -48,6 +51,18 @@ export function worktreePaths() {
     .filter((line) => line.startsWith("worktree "))
     .map((line) => line.slice("worktree ".length))
     .map((path) => (existsSync(path) ? realpathSync(path) : path));
+}
+
+function mainRoot() {
+  return process.env.T3CODE_PROJECT_ROOT || worktreePaths()[0];
+}
+
+/** Always from main's folder, so a branch's docker-compose.yml never recreates the shared server. */
+function composeUp() {
+  execFileSync("docker", ["compose", "up", "-d", "--wait", "postgres"], {
+    cwd: mainRoot(),
+    stdio: "inherit",
+  });
 }
 
 export function psql(sql: string) {
@@ -93,9 +108,7 @@ export function composeProject() {
 function startServer(port: number) {
   // Skips compose when another checkout already started the server: recreating it would drop
   // every other checkout's connections.
-  if (inspect("{{.State.Health.Status}}") !== "healthy") {
-    execFileSync("docker", ["compose", "up", "-d", "--wait"], { stdio: "inherit" });
-  }
+  if (inspect("{{.State.Health.Status}}") !== "healthy") composeUp();
   if (!publishedPorts().has(port)) {
     throw new Error(
       `${CONTAINER} does not publish host port ${port} (it publishes ${[...publishedPorts()].join(", ") || "none"}).\n` +
@@ -131,6 +144,32 @@ export function isListening(port: number) {
   return Promise.all([probe("127.0.0.1"), probe("::1")]).then((open) => open.some(Boolean));
 }
 
+function migrate(root: string, database: string, pg: number) {
+  // `bun run` puts node_modules/.bin on PATH, which a bare spawn from the T3 hook may not have.
+  // DATABASE_URL is passed explicitly because dotenv never overrides an inherited value.
+  execFileSync("bun", ["run", "db:migrate"], {
+    cwd: root,
+    stdio: "inherit",
+    env: { ...process.env, DATABASE_URL: databaseUrl(database, pg) },
+  });
+}
+
+/** Rebuilds the database this worktree's .env names, and only if it is this worktree's own. */
+function resetDatabase(root: string, envText: string | undefined, pg: number) {
+  const database = databaseFromUrl(readEnvValue(envText ?? "", "DATABASE_URL"));
+  if (!isOwnDatabase(database, root)) {
+    throw new Error(
+      `.env names database ${database ?? "(none)"}, not this worktree's own. Run \`vp run db:setup\` first.`,
+    );
+  }
+  startServer(pg);
+  // FORCE: a running dev server holds connections to it.
+  psql(`DROP DATABASE IF EXISTS "${assertSafeIdentifier(database)}" WITH (FORCE)`);
+  createDatabase(database);
+  migrate(root, database, pg);
+  console.log(`Reset database ${database}. It is empty until Connect Strava and Sync from Strava.`);
+}
+
 function portsOfOtherWorktrees(self: string) {
   const ports = new Set<number>();
   for (const path of worktreePaths()) {
@@ -147,6 +186,11 @@ async function main() {
   const examplePath = join(root, ".env.example");
   const gitDir = git("rev-parse", "--path-format=absolute", "--git-dir");
   const isMain = gitDir === git("rev-parse", "--path-format=absolute", "--git-common-dir");
+  if (process.argv.includes("--db-up")) return composeUp();
+  if (isMain && reset) {
+    throw new Error(`db:reset is for worktrees; it never resets ${SHARED_DATABASE}.`);
+  }
+
   const original = readOptional(envPath);
   const pg = pgPort(original);
   const existing = original === undefined ? undefined : migrateLegacyPgPort(original, pg);
@@ -175,6 +219,8 @@ async function main() {
     return;
   }
 
+  if (reset) return resetDatabase(root, existing, pg);
+
   const branch = git("rev-parse", "--abbrev-ref", "HEAD");
   const database = worktreeDatabaseName(branch === "HEAD" ? "" : branch, root);
   const plan = planEnv(existing, database, isolate);
@@ -194,8 +240,7 @@ async function main() {
 
   let base = existing;
   if (base === undefined) {
-    const mainRoot = process.env.T3CODE_PROJECT_ROOT || worktreePaths()[0];
-    base = readOptional(join(mainRoot, ".env")) ?? readFileSync(examplePath, "utf8");
+    base = readOptional(join(mainRoot(), ".env")) ?? readFileSync(examplePath, "utf8");
   }
   const current = Number(readEnvValue(existing ?? "", "PORT"));
   const port = await pickPort(current, portsOfOtherWorktrees(root), isListening);
@@ -209,13 +254,7 @@ async function main() {
   );
   console.log(`Wrote .env: database ${database}, port ${port}`);
 
-  // `bun run` puts node_modules/.bin on PATH, which a bare spawn from the T3 hook may not have.
-  // DATABASE_URL is passed explicitly because dotenv never overrides an inherited value.
-  execFileSync("bun", ["run", "db:migrate"], {
-    cwd: root,
-    stdio: "inherit",
-    env: { ...process.env, DATABASE_URL: databaseUrl(database, pg) },
-  });
+  migrate(root, database, pg);
   console.log("Migrated. The database is empty until Connect Strava and Sync from Strava.");
 }
 

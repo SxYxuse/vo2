@@ -33,9 +33,12 @@ for (const name of stale) {
     continue;
   }
   try {
-    psql(`DROP DATABASE "${assertSafeIdentifier(name)}"`);
+    // FORCE: a dev server left running in a removed worktree still holds connections.
+    psql(`DROP DATABASE "${assertSafeIdentifier(name)}" WITH (FORCE)`);
     console.log(`Dropped ${name}`);
-  } catch {
-    console.warn(`Skipped ${name}: still in use. Stop whatever is connected and run again.`);
+  } catch (error) {
+    console.warn(
+      `Skipped ${name}: ${error instanceof Error ? error.message.trim() : String(error)}`,
+    );
   }
 }

@@ -35,14 +35,15 @@ The most common defect is a change that works on the path you tested and is miss
 
 **Prod, staging, previews, their databases or logs, or a dev link for the developer:** read [`docs/agents/production.md`](docs/agents/production.md) first. Those environments run on this machine and are read-only without the developer's confirmation.
 
-### Databases
+## Worktrees
 
-- Every checkout shares one Postgres server, compose project `vo2`, on host port 55432 (`VO2_PG_PORT`), not 5432, which other projects on this machine use. `vp run db:up` attaches to it. `vp run db:down` stops it for every checkout.
-- The main checkout uses database `vo2`. A new worktree's setup hook (`vp run db:setup`) creates its own `vo2_wt_*` database, migrates it, and writes `DATABASE_URL`, `PORT`, and `BETTER_AUTH_URL` to `.env`.
-- A worktree's database stays empty until **Sync from Strava**. Do not point a feature worktree at database `vo2`, and do not migrate `vo2` from a feature worktree.
-- A worktree created before the hook still shares `vo2`. `bun scripts/worktree-setup.ts --isolate` gives it its own database.
-- If setup or sign-in fails, run `vp run doctor` first.
-- `vp run db:prune` drops `vo2_wt_*` databases whose worktree is gone (`--dry-run` lists them).
+Worktrees run in parallel: each gets its own dev port and database, and nothing outside the repo blocks it (mock Strava needs no callback URL, and a real Strava app allows any port on `localhost`).
+
+- **Each worktree gets**, from the setup hook (`vp run db:setup`, run by `t3.json` on creation): `.env` copied once from the main checkout's, then its own `PORT` and `BETTER_AUTH_URL` (from 3100 to 3999) and its own `vo2_wt_*` database, migrated. Rerunning setup keeps both. The database stays empty until **Sync from Strava**.
+- **Shared:** one Postgres server, compose project `vo2`, on host port 55432 (`VO2_PG_PORT`), not 5432, which other projects on this machine use. `vp run db:up` runs Compose from the main checkout's folder, so a branch's `docker-compose.yml` never recreates it. The main checkout uses database `vo2`.
+- **`vp run dev` and `dev:mock` check first** (`scripts/dev-guard.ts`) and refuse a checkout that isn't set up, a worktree whose `DATABASE_URL` (the shell's wins over `.env`) isn't its own, and a `PORT` another process holds, naming its PID and folder.
+- **Never** point a worktree at database `vo2` or migrate `vo2` from one, run `docker compose` or `vp run db:down` from a worktree (it stops the server for every checkout), or kill dev servers by name.
+- **Recover:** if setup or sign-in fails, run `vp run doctor` first. A failed install: rerun `bun install --frozen-lockfile`, then `vp run db:setup`. A bad `.env`: delete it and rerun `vp run db:setup`, since setup keeps an existing one. A worktree created before the hook still shares `vo2` until `bun scripts/worktree-setup.ts --isolate`. `vp run db:reset` drops and rebuilds this worktree's database. `vp run db:prune` drops `vo2_wt_*` databases whose worktree is gone (`--dry-run` lists them).
 
 ## Generated files
 
